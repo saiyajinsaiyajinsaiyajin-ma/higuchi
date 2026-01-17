@@ -1,0 +1,360 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  onAuthStateChanged,
+  signInWithCustomToken
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  doc, 
+  setDoc, 
+  onSnapshot,
+  writeBatch,
+  serverTimestamp
+} from 'firebase/firestore';
+import { 
+  Users, 
+  CheckCircle, 
+  AlertTriangle, 
+  RefreshCw, 
+  Activity,
+  UserCheck
+} from 'lucide-react';
+
+// --- Firebase Configuration & Initialization ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// --- Constants ---
+const GRADES = [1, 2, 3, 4, 5, 6];
+const CLASSES = ['A', 'B'];
+
+// Construct the master list of all 12 classes
+const ALL_CLASSES = [];
+GRADES.forEach(g => {
+  CLASSES.forEach(c => {
+    ALL_CLASSES.push({ id: `${g}-${c}`, label: `${g}年${c}組` });
+  });
+});
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [drillData, setDrillData] = useState({});
+  const [loading, setLoading] = useState(true);
+  const [selectedClass, setSelectedClass] = useState(null); // For the modal
+  const [inputCount, setInputCount] = useState('');
+  const [inputNote, setInputNote] = useState('');
+  const [statusType, setStatusType] = useState('safe'); // 'safe' or 'issue'
+
+  // --- Authentication ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Auth failed", error);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, (u) => setUser(u));
+    return () => unsubscribe();
+  }, []);
+
+  // --- Real-time Data Listener ---
+  useEffect(() => {
+    if (!user) return;
+
+    // Use a public collection so all teachers see the same data
+    const collectionRef = collection(db, 'artifacts', appId, 'public', 'data', 'drill_status');
+
+    const unsubscribe = onSnapshot(collectionRef, (snapshot) => {
+      const data = {};
+      snapshot.forEach((doc) => {
+        data[doc.id] = doc.data();
+      });
+      setDrillData(data);
+      setLoading(false);
+    }, (error) => {
+      console.error("Data fetch error:", error);
+      setLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // --- Actions ---
+
+  const handleClassClick = (classInfo) => {
+    const current = drillData[classInfo.id];
+    setSelectedClass(classInfo);
+    setInputCount(current?.count ? current.count.toString() : '');
+    setInputNote(current?.note || '');
+    setStatusType(current?.status === 'issue' ? 'issue' : 'safe');
+  };
+
+  const handleSave = async () => {
+    if (!selectedClass || !user) return;
+
+    const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'drill_status', selectedClass.id);
+    
+    const payload = {
+      id: selectedClass.id,
+      label: selectedClass.label,
+      count: parseInt(inputCount) || 0,
+      note: inputNote,
+      status: statusType, // 'safe' or 'issue'
+      reported: true,
+      updatedAt: serverTimestamp(),
+      updatedBy: user.uid
+    };
+
+    try {
+      await setDoc(docRef, payload, { merge: true });
+      setSelectedClass(null); // Close modal
+    } catch (e) {
+      console.error("Error saving:", e);
+      alert("保存に失敗しました。再試行してください。");
+    }
+  };
+
+  const handleResetAll = async () => {
+    if (!confirm('本当に全てのデータをリセットしますか？訓練開始前にのみ使用してください。')) return;
+    
+    const batch = writeBatch(db);
+    ALL_CLASSES.forEach(c => {
+      const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'drill_status', c.id);
+      // Reset to initial state
+      batch.set(docRef, {
+        id: c.id,
+        label: c.label,
+        count: 0,
+        note: '',
+        status: 'unreported',
+        reported: false,
+        updatedAt: serverTimestamp()
+      });
+    });
+
+    try {
+      await batch.commit();
+    } catch (e) {
+      console.error("Reset failed", e);
+    }
+  };
+
+  // --- Derived State (Summary) ---
+  const summary = useMemo(() => {
+    let reportedCount = 0;
+    let totalStudents = 0;
+    let issueCount = 0;
+
+    ALL_CLASSES.forEach(c => {
+      const data = drillData[c.id];
+      if (data && data.reported) {
+        reportedCount++;
+        totalStudents += (data.count || 0);
+        if (data.status === 'issue') issueCount++;
+      }
+    });
+
+    return { reportedCount, totalStudents, issueCount };
+  }, [drillData]);
+
+  // --- Render Helpers ---
+  const getStatusColor = (classId) => {
+    const data = drillData[classId];
+    if (!data || !data.reported) return 'bg-gray-100 border-gray-300 text-gray-500'; // 未報告
+    if (data.status === 'issue') return 'bg-red-100 border-red-500 text-red-700 animate-pulse'; // 問題あり
+    return 'bg-green-100 border-green-500 text-green-700'; // 完了
+  };
+
+  const getStatusIcon = (classId) => {
+    const data = drillData[classId];
+    if (!data || !data.reported) return <Activity className="w-5 h-5 opacity-50" />;
+    if (data.status === 'issue') return <AlertTriangle className="w-5 h-5 text-red-600" />;
+    return <CheckCircle className="w-5 h-5 text-green-600" />;
+  };
+
+  if (!user) return <div className="flex items-center justify-center h-screen bg-gray-50">認証中...</div>;
+
+  return (
+    <div className="min-h-screen bg-slate-50 font-sans text-slate-900 pb-20">
+      {/* Header / Dashboard */}
+      <header className="bg-blue-600 text-white p-4 shadow-md sticky top-0 z-10">
+        <div className="max-w-4xl mx-auto">
+          <div className="flex justify-between items-center mb-4">
+            <h1 className="text-xl font-bold flex items-center gap-2">
+              <Users className="w-6 h-6" />
+              防災訓練 点呼ボード
+            </h1>
+            <div className="text-xs bg-blue-700 px-2 py-1 rounded">
+              Online
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 text-center">
+            <div className="bg-blue-500/50 p-2 rounded-lg">
+              <div className="text-xs opacity-80">報告済み</div>
+              <div className="text-2xl font-bold">
+                {summary.reportedCount} <span className="text-sm font-normal">/ 12</span>
+              </div>
+            </div>
+            <div className="bg-blue-500/50 p-2 rounded-lg">
+              <div className="text-xs opacity-80">確認人数</div>
+              <div className="text-2xl font-bold">
+                {summary.totalStudents} <span className="text-sm font-normal">名</span>
+              </div>
+            </div>
+            <div className={`${summary.issueCount > 0 ? 'bg-red-500' : 'bg-blue-500/50'} p-2 rounded-lg transition-colors`}>
+              <div className="text-xs opacity-80">要対応</div>
+              <div className="text-2xl font-bold">
+                {summary.issueCount} <span className="text-sm font-normal">クラス</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Grid */}
+      <main className="max-w-4xl mx-auto p-4">
+        {loading ? (
+          <div className="text-center py-10 text-gray-500">データを読み込んでいます...</div>
+        ) : (
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+            {ALL_CLASSES.map((classInfo) => {
+              const data = drillData[classInfo.id];
+              const isReported = data?.reported;
+              
+              return (
+                <button
+                  key={classInfo.id}
+                  onClick={() => handleClassClick(classInfo)}
+                  className={`
+                    relative p-4 rounded-xl border-2 shadow-sm flex flex-col items-center justify-center h-32 transition-all active:scale-95
+                    ${getStatusColor(classInfo.id)}
+                  `}
+                >
+                  <div className="absolute top-2 right-2">
+                    {getStatusIcon(classInfo.id)}
+                  </div>
+                  <div className="text-2xl font-bold mb-1">{classInfo.label}</div>
+                  <div className="text-sm font-medium">
+                    {isReported ? (
+                      <span>
+                        {data.count}名 <span className="text-xs opacity-75">{data.status === 'issue' ? '要救助' : '安全'}</span>
+                      </span>
+                    ) : (
+                      <span className="opacity-50">未報告</span>
+                    )}
+                  </div>
+                  {isReported && data.note && (
+                    <div className="mt-1 text-xs truncate max-w-full px-2 bg-white/30 rounded">
+                      {data.note}
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Reset Button Area */}
+        <div className="mt-12 text-center">
+           <button 
+             onClick={handleResetAll}
+             className="text-gray-400 text-sm hover:text-red-500 flex items-center justify-center gap-1 mx-auto border border-gray-200 px-4 py-2 rounded-full bg-white"
+           >
+             <RefreshCw className="w-3 h-3" />
+             全データをリセット（訓練開始前）
+           </button>
+        </div>
+      </main>
+
+      {/* Input Modal */}
+      {selectedClass && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+          <div className="bg-white rounded-2xl w-full max-w-sm shadow-2xl overflow-hidden animate-in fade-in zoom-in duration-200">
+            <div className="bg-slate-100 p-4 border-b flex justify-between items-center">
+              <h2 className="text-xl font-bold text-slate-800">{selectedClass.label} 報告</h2>
+              <button onClick={() => setSelectedClass(null)} className="text-slate-500 hover:text-slate-800 text-2xl font-light">×</button>
+            </div>
+            
+            <div className="p-6 space-y-6">
+              {/* Status Toggle */}
+              <div className="flex rounded-lg bg-gray-100 p-1">
+                <button
+                  onClick={() => setStatusType('safe')}
+                  className={`flex-1 py-2 rounded-md text-sm font-bold transition-all flex items-center justify-center gap-2 ${
+                    statusType === 'safe' ? 'bg-green-500 text-white shadow' : 'text-gray-500 hover:bg-gray-200'
+                  }`}
+                >
+                  <CheckCircle className="w-4 h-4" />
+                  全員安全
+                </button>
+                <button
+                  onClick={() => setStatusType('issue')}
+                  className={`flex-1 py-2 rounded-md text-sm font-bold transition-all flex items-center justify-center gap-2 ${
+                    statusType === 'issue' ? 'bg-red-500 text-white shadow' : 'text-gray-500 hover:bg-gray-200'
+                  }`}
+                >
+                  <AlertTriangle className="w-4 h-4" />
+                  問題あり
+                </button>
+              </div>
+
+              {/* Count Input */}
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-2">確認人数</label>
+                <div className="flex gap-2">
+                  <input
+                    type="number"
+                    value={inputCount}
+                    onChange={(e) => setInputCount(e.target.value)}
+                    placeholder="0"
+                    className="flex-1 text-center text-3xl font-bold p-3 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"
+                    autoFocus
+                  />
+                  <div className="flex flex-col gap-1">
+                    <button onClick={() => setInputCount(c => String(Number(c || 0) + 1))} className="bg-gray-200 px-3 rounded-t hover:bg-gray-300">+</button>
+                    <button onClick={() => setInputCount(c => String(Math.max(0, Number(c || 0) - 1)))} className="bg-gray-200 px-3 rounded-b hover:bg-gray-300">-</button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Note Input */}
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">備考 (任意)</label>
+                <input
+                  type="text"
+                  value={inputNote}
+                  onChange={(e) => setInputNote(e.target.value)}
+                  placeholder="欠席1名、保健室待機など"
+                  className="w-full p-3 border rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                />
+              </div>
+
+              <button
+                onClick={handleSave}
+                className={`w-full py-4 rounded-xl text-lg font-bold text-white shadow-lg transition-transform active:scale-95 ${
+                  statusType === 'issue' ? 'bg-red-600 hover:bg-red-700' : 'bg-blue-600 hover:bg-blue-700'
+                }`}
+              >
+                報告を送信
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
